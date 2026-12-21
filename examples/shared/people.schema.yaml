@@ -1,0 +1,42 @@
+schema: md-hierarchy/v1
+name: people
+version: 1.0.0
+description: >
+  People who write, speak and organize. Shared by the portfolio and the conference
+  examples, which import it under the `people` namespace.
+
+types:
+  Person:
+    abstract: true
+    description: Someone identified by a stable slug, introduced by a short biography.
+    frontmatter:
+      required: [id, name]
+      fields:
+        id:
+          type: string
+          pattern: "^[a-z0-9]+(-[a-z0-9]+)*$"
+          description: Stable slug, used by the references of other documents.
+        name: string
+        affiliation: string
+        website: url
+        orcid:
+          type: string
+          pattern: "^\\d{4}-\\d{4}-\\d{4}-\\d{3}[\\dX]$"
+    content:
+      lead:
+        required: true
+        level: warning
+        message: A person is introduced by a short biography, before any section.
+
+  Author:
+    extends: Person
+    description: A person who writes or speaks. Stored as a file or as a folder (with a portrait…).
+    frontmatter:
+      fields:
+        topics: { type: "string[]", unique: true }
+    methods:
+      displayName:
+        kind: native
+        description: Name and affiliation, for programs and bibliographies.
+        returns: string
+        validateOutput: true

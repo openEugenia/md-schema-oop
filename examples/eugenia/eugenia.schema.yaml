@@ -1,0 +1,297 @@
+schema: md-hierarchy/v1
+name: eugenia
+version: 2.0.0
+description: >
+  The storage format (version 2) of an Eugenia wiki, a personal knowledge wiki on git
+  (https://github.com/openEugenia/eugenia, docs/format.md): a wiki of categories, atomic
+  knowledge items and flashcards; a flat library of sources with their indexes; and the
+  discussions. Every page is a folder holding an index.md; names starting with "_" or "."
+  are reserved for the application.
+imports:
+  biblio: ../shared/biblio.schema.yaml
+root: Repository
+identity: id
+discriminatorKey: type
+ignore: ["_*", ".*"]
+orderBy: order
+links:
+  broken: warning
+
+types:
+  Repository:
+    description: >
+      The root of the repository. `.notes/` (configuration, prompts) is reserved and is not
+      part of the hierarchy; the other files at the root (README…) are attachments.
+    layout: folder
+    index: optional
+    children:
+      - pattern: wiki
+        types: [Category]
+        minItems: 1
+        maxItems: 1
+        description: The wiki; its root page is the global category.
+      - pattern: library
+        types: [Library]
+        maxItems: 1
+      - pattern: "discussions/*"
+        types: [Discussion]
+
+  # ---------------------------------------------------------------------------
+  # Common properties
+  # ---------------------------------------------------------------------------
+
+  Visible:
+    interface: true
+    description: >
+      Public or private. Without `visibility`, a page inherits it from its parent (the
+      default is private), and a public page cannot have a private ancestor.
+    frontmatter:
+      fields:
+        visibility: { enum: [public, private], inherit: true, default: private }
+    rules:
+      - rule: ancestors
+        field: visibility
+        when: public
+        expect: public
+        message: A public page cannot have a private ancestor.
+
+  Page:
+    abstract: true
+    implements: [Visible]
+    layout: folder
+    description: A page of the wiki or of the library, with its stable identifier.
+    frontmatter:
+      required: [id]
+      recommended: [title]
+      fields:
+        id:
+          type: string
+          pattern: "^[0-9A-HJKMNP-TV-Z]{26}$"
+          description: ULID, never changes (renaming a page renames its folder only).
+        title: string
+        created: datetime
+        updated: datetime
+        tags: { type: "string[]", unique: true }
+        order: { type: number, description: "Order among the siblings, then the title." }
+
+  # ---------------------------------------------------------------------------
+  # The wiki
+  # ---------------------------------------------------------------------------
+
+  Category:
+    extends: Page
+    discriminator: [category, note]
+    description: A category (sub-wiki); its body is a free introduction.
+    children:
+      - types: [Category, Knowledge]
+        default: Category
+      - pattern: _summary
+        types: [PrivateSummary]
+        maxItems: 1
+      - pattern: _summary.public
+        types: [PublicSummary]
+        maxItems: 1
+    methods:
+      outline:
+        kind: native
+        description: Titles of the subcategories and knowledge items, in order.
+        returns: "string[]"
+      describe:
+        kind: ai
+        description: Describes the sub-wiki from its children, like Eugenia's descriptions.
+        prompt: |
+          Describe the category "{{title}}" of a personal wiki in at most three sentences,
+          from its introduction and its children only.
+          Introduction: {{lead}}
+          Children: {{children}}
+          Answer with JSON: {"description": "…"}
+        returns:
+          type: object
+          required: [description]
+          fields:
+            description: { type: string, maxLength: 1200 }
+        maxTokens: 400
+        fallback: plainDescription
+      plainDescription:
+        kind: native
+        description: Deterministic description (fallback of describe).
+        returns:
+          type: object
+          required: [description]
+          fields: { description: string }
+
+  Knowledge:
+    extends: Page
+    description: >
+      An atomic knowledge item. Its body starts with the statement, whose bold part is the
+      learning target; it only contains flashcards.
+    frontmatter:
+      recommended: [sources]
+      fields:
+        sources:
+          type: list
+          items:
+            type: object
+            fields:
+              ref: { type: ref, to: [Source], level: warning }
+              locator: string
+              description: string
+              url: url
+        extracted_from: { type: ref, to: [Source, Discussion], level: warning }
+    content:
+      lead:
+        required: true
+        level: warning
+        message: The knowledge item has no statement.
+    children:
+      - types: [Flashcard]
+    methods:
+      learningTargets:
+        kind: native
+        description: The bold parts of the statement.
+        returns: "string[]"
+
+  Flashcard:
+    extends: Page
+    description: A flashcard testing its parent knowledge item. It has no subpage.
+    children: []
+    content:
+      headings:
+        required: [Question, Expected answer]
+        aliases:
+          Expected answer: [Réponse attendue, Réponse, Answer]
+        level: warning
+    methods:
+      quizItem:
+        kind: native
+        description: The question and the expected answer.
+        returns:
+          type: object
+          required: [question, answer]
+          fields: { question: string, answer: string }
+        validateOutput: true
+
+  # ---------------------------------------------------------------------------
+  # The library
+  # ---------------------------------------------------------------------------
+
+  Library:
+    description: The library, a flat list of sources. Its folder needs no index.md.
+    layout: folder
+    index: optional
+    children:
+      - types: [Source]
+
+  Source:
+    extends: Page
+    implements: [biblio:Citable]
+    discriminator: [source, note]
+    description: >
+      A source, filed in a category of the wiki by `category` (the root by default): the
+      files do not move. Its body is the text Eugenia indexes and extracts knowledge from.
+    frontmatter:
+      fields:
+        kind: { enum: [book, article, web, video, audio, document, other] }
+        authors: { type: "string[]" }
+        published: { type: string, description: "Date or year, free text." }
+        url: url
+        file: { type: file, level: warning, description: "Personal file, never published." }
+        category: { type: ref, to: [Category], level: warning }
+    children:
+      - pattern: _index
+        types: [SourceIndex]
+        maxItems: 1
+    methods:
+      filedIn:
+        kind: native
+        description: The category the source is filed in, in the common hierarchy.
+
+  IndexNode:
+    abstract: true
+    layout: folder
+    description: >
+      A node of the index of a source: a knowledge tree generated by a model, one folder per
+      node. Its body is a self-contained description, then the knowledge to extract.
+    frontmatter:
+      required: [title]
+      fields:
+        title: string
+        order: number
+    content:
+      lead: { required: true, level: warning, message: The node has no description. }
+    children:
+      - types: [Section]
+
+  SourceIndex:
+    extends: IndexNode
+    discriminator: source-index
+    description: The root of the index (`_index/index.md`), which sums up the source.
+    frontmatter:
+      required: [model, text_sha, generated]
+      fields:
+        model: string
+        text_sha: { type: string, pattern: "^[0-9a-f]{7,40}$" }
+        generated: datetime
+
+  Section:
+    extends: IndexNode
+    discriminator: section
+
+  # ---------------------------------------------------------------------------
+  # Descriptions of the sub-wikis
+  # ---------------------------------------------------------------------------
+
+  Summary:
+    abstract: true
+    layout: file
+    description: Description of a sub-wiki, generated by a model, with the fingerprint of its sources.
+    frontmatter:
+      required: [scope, model, generated]
+      fields:
+        id: { type: string, pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" }
+        scope: { enum: [private, public] }
+        model: string
+        generated: datetime
+        locked: boolean
+        sources: { type: map, values: { type: string, pattern: "^[0-9a-f]{7}$" } }
+
+  PrivateSummary:
+    extends: Summary
+    discriminator: summary
+    description: "`_summary.md`: description over all the children."
+    frontmatter:
+      fields:
+        scope: { enum: [private] }
+
+  PublicSummary:
+    extends: Summary
+    discriminator: summary
+    description: "`_summary.public.md`: description over the public children only."
+    frontmatter:
+      fields:
+        scope: { enum: [public] }
+
+  # ---------------------------------------------------------------------------
+  # Discussions
+  # ---------------------------------------------------------------------------
+
+  Discussion:
+    implements: [Visible]
+    layout: any
+    description: >
+      A discussion, question, quiz or quick note: one file in discussions/ (or a folder with
+      one file per message). One section per message, `## <role> · <timestamp>`.
+    frontmatter:
+      recommended: [id, title]
+      fields:
+        id: { type: string, pattern: "^[0-9A-HJKMNP-TV-Z]{26}$" }
+        kind: { enum: [discussion, question, quiz, note], default: discussion }
+        title: string
+        about: { type: ref, to: [Page], level: warning }
+        scope_node: { type: ref, to: [Page], level: warning }
+        created: datetime
+        updated: datetime
+    content:
+      headings:
+        pattern: "^(user|eugenia) · \\d{4}-\\d{2}-\\d{2}T"
+        level: warning

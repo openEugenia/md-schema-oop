@@ -1,0 +1,71 @@
+schema: md-hierarchy/v1
+name: biblio
+version: 1.0.0
+description: >
+  Citable works. `Citable` is an interface (a mixin): any type can implement it, such as a
+  conference talk or an Eugenia library source, and get its methods.
+imports:
+  people: ./people.schema.yaml
+
+types:
+  Citable:
+    interface: true
+    description: Anything that can be cited.
+    frontmatter:
+      required: [title]
+      fields:
+        title: string
+        year: { type: integer, min: 1400, max: 2100 }
+    methods:
+      toBibtex:
+        kind: native
+        description: BibTeX entry of the document.
+        params:
+          citeKey: { type: string, pattern: "^[\\w:-]+$" }
+        returns: { type: string, pattern: "^@\\w+\\{" }
+        validateOutput: true
+      citation:
+        kind: native
+        description: One-line citation (authors, title, year).
+        returns: string
+
+  Work:
+    abstract: true
+    implements: [Citable]
+    layout: file
+    description: A published work, stored as one Markdown file whose lead is its abstract.
+    frontmatter:
+      required: [id, year, authors]
+      recommended: [url]
+      fields:
+        id: { type: string, pattern: "^[a-z0-9]+(-[a-z0-9]+)*$" }
+        authors: { type: "ref<people:Author>[]", minItems: 1, unique: true }
+        url: url
+        tags: { type: "string[]", unique: true }
+    content:
+      lead: { required: true, message: A work starts with its abstract. }
+    links:
+      - forbidSelfLink: true
+    rules:
+      - rule: unique
+        field: title
+        scope: global
+        level: warning
+        message: Another work has the same title.
+
+  Book:
+    extends: Work
+    frontmatter:
+      required: [publisher]
+      fields:
+        publisher: string
+        isbn: { type: string, pattern: "^97[89]-?\\d{1,5}-?\\d+-?\\d+-?[\\dX]$" }
+        pages: { type: integer, min: 1 }
+
+  Article:
+    extends: Work
+    frontmatter:
+      required: [venue]
+      fields:
+        venue: string
+        doi: { type: string, pattern: "^10\\.\\d{4,9}/\\S+$" }
