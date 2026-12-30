@@ -1,7 +1,8 @@
 /**
  * A typed Markdown document: its properties (frontmatter with inherited and default values,
- * AST, children, links) and the methods its type declares.
+ * AST, children, references) and the methods of its type.
  */
+import type { z } from "zod";
 import {
   analyzeContent,
   type ContentAnalysis,
@@ -10,37 +11,38 @@ import {
   type ParsedMarkdown,
 } from "../markdown/document.ts";
 import { basename, humanize } from "../paths.ts";
-import type { ResolvedSlot, ResolvedType } from "../schema/registry.ts";
+import { collectRefs, fieldSchemas, type ResolvedSlot, type TypeInfo } from "../schema/define.ts";
+import { fieldMeta, type DocType } from "../schema/meta.ts";
+import { invoke, type AiProvider, type MethodTrace } from "./methods.ts";
 
 /** How a document is stored: a folder with an `index.md`, a `.md` file, or a folder without index. */
 export type DocumentForm = "folder" | "file" | "virtual";
 
-/** What an object needs from its hierarchy: identifiers and the conventions of the module. */
-export interface ObjectIndex {
+/** What an object needs from its surroundings: identifiers, conventions, method runtime. */
+export interface ObjectContext {
   get(id: string): MarkdownObject | undefined;
   readonly identity: string;
+  readonly ai?: AiProvider;
+  readonly onTrace?: (trace: MethodTrace) => void;
 }
 
-/** Calls a method declared by the type of an object (bound by the engine). */
-export type MethodInvoker = (self: MarkdownObject, method: string, args: unknown[]) => unknown;
-
 export interface MarkdownObjectInit {
-  type: ResolvedType;
+  type: TypeInfo;
   form: DocumentForm;
   /** Folder (folder and virtual forms) or file path (file form), relative to the hierarchy root. */
   path: string;
   /** The Markdown file: `<folder>/index.md` or `<file>.md`; absent for a virtual document. */
   filePath?: string;
   document?: ParsedMarkdown;
-  identity?: string;
+  context?: ObjectContext;
 }
 
-export class MarkdownObject {
-  readonly type: ResolvedType;
+export class MarkdownObject<F = Record<string, unknown>> {
+  readonly type: TypeInfo;
   readonly form: DocumentForm;
   readonly path: string;
   readonly filePath?: string;
-  /** Folder against which relative links and `file` fields resolve. */
+  /** Folder against which relative links and `file()` fields resolve. */
   readonly dir: string;
   /** Last segment of the path, without `.md`. */
   readonly name: string;
@@ -53,9 +55,7 @@ export class MarkdownObject {
   readonly children: MarkdownObject[] = [];
   /** Files of the document that are not documents themselves (images, PDF…). */
   readonly attachments: string[] = [];
-  index?: ObjectIndex;
-  invoker?: MethodInvoker;
-  private readonly identityKey: string;
+  context?: ObjectContext;
   private analysisCache?: ContentAnalysis;
 
   constructor(init: MarkdownObjectInit) {
@@ -68,12 +68,12 @@ export class MarkdownObject {
     this.frontmatter = init.document?.frontmatter ?? {};
     this.content = init.document?.content ?? "";
     if (init.document) this.document = init.document;
-    this.identityKey = init.identity ?? "id";
+    if (init.context) this.context = init.context;
   }
 
-  /** Identifier (identity key of the module, `id` by default). */
+  /** Identifier (identity key of the schema, `id` by default). */
   get id(): string | undefined {
-    const value = this.frontmatter[this.index?.identity ?? this.identityKey];
+    const value = this.frontmatter[this.context?.identity ?? "id"];
     return typeof value === "string" || typeof value === "number" ? String(value) : undefined;
   }
 
@@ -100,51 +100,55 @@ export class MarkdownObject {
     return this.analysis.links;
   }
 
-  /** Body of a section, by heading (or one of its aliases declared by the type). */
+  /** Body of a section, by heading or by one of the aliases the type declares. */
   section(heading: string): string | undefined {
     const direct = this.analysis.sections.get(heading);
     if (direct !== undefined) return direct;
-    const declared = this.type.content.headings.required.find(
-      (h) => h.heading === heading || h.aliases.includes(heading),
-    );
-    for (const name of declared ? [declared.heading, ...declared.aliases] : []) {
-      const body = this.analysis.sections.get(name);
-      if (body !== undefined) return body;
+    for (const [main, spellings] of Object.entries(this.type.aliases)) {
+      const names = [main, ...spellings];
+      if (!names.includes(heading)) continue;
+      for (const name of names) {
+        const body = this.analysis.sections.get(name);
+        if (body !== undefined) return body;
+      }
     }
     return undefined;
   }
 
   /**
-   * Effective value of a field: the declared value, else (for an `inherit` field) the value of
-   * the nearest ancestor whose type declares the field, else the default of the contract.
+   * Effective value of a field: the declared value, else (for an `inherit()` field) the value of
+   * the nearest ancestor whose type declares the field, else the Zod default of the field.
    */
+  get<K extends keyof F & string>(field: K): F[K];
+  get(field: string): unknown;
   get(field: string): unknown {
     const value = this.frontmatter[field];
     if (value !== undefined && value !== null) return value;
-    const spec = this.type.frontmatter.fields[field];
-    if (spec?.inherit) {
+    const schemas = fieldSchemas(this.type, field);
+    if (schemas.some((s) => fieldMeta(s)?.inherit)) {
       for (let p = this.parent; p; p = p.parent) {
-        if (p.type.frontmatter.fields[field]) return p.get(field);
+        if (p.type.fieldNames.has(field)) return p.get(field);
       }
     }
-    return spec?.default;
+    const fallback = schemas[0]?.safeParse(undefined);
+    return fallback?.success ? fallback.data : undefined;
   }
 
   /** Effective values of the declared fields, plus the other frontmatter keys. */
-  get fields(): Record<string, unknown> {
+  get fields(): F {
     const out: Record<string, unknown> = { ...this.frontmatter };
-    for (const name of Object.keys(this.type.frontmatter.fields)) {
+    for (const name of this.type.fieldNames) {
       const value = this.get(name);
       if (value !== undefined) out[name] = value;
     }
-    return out;
+    return out as F;
   }
 
-  /** Documents named by a `ref` field (a list for a list of references). */
+  /** Documents named by a `ref()` field (a list for a list of references). */
   resolve(field: string): MarkdownObject | MarkdownObject[] | undefined {
     const value = this.get(field);
     const lookup = (v: unknown): MarkdownObject | undefined =>
-      typeof v === "string" || typeof v === "number" ? this.index?.get(String(v)) : undefined;
+      typeof v === "string" || typeof v === "number" ? this.context?.get(String(v)) : undefined;
     if (Array.isArray(value)) {
       return value.map(lookup).filter((o): o is MarkdownObject => o !== undefined);
     }
@@ -157,16 +161,37 @@ export class MarkdownObject {
     return r === undefined ? [] : Array.isArray(r) ? r : [r];
   }
 
+  /** Every reference of the frontmatter (all `ref()` fields, nested ones included). */
+  references(): { path: string; id: string; target?: MarkdownObject }[] {
+    const seen = new Set<string>();
+    const out: { path: string; id: string; target?: MarkdownObject }[] = [];
+    for (const t of this.type.ancestry) {
+      for (const r of collectRefs(t.schema, this.frontmatter)) {
+        if (seen.has(r.path)) continue;
+        seen.add(r.path);
+        const target = this.context?.get(r.id);
+        out.push(target ? { ...r, target } : r);
+      }
+    }
+    return out;
+  }
+
   /** True if the type is `type` or inherits from it (`extends` or `implements`). */
-  is(type: string | ResolvedType): boolean {
+  is(type: DocType | TypeInfo | string): boolean {
     return this.type.ancestry.some((t) =>
       typeof type === "string"
-        ? t.label === type ||
-          t.name === type ||
-          t.id === type ||
-          `${t.module.name}:${t.name}` === type
-        : t === type,
+        ? t.name === type
+        : "schema" in type && "ancestry" in type
+          ? t === type
+          : t.schema === type,
     );
+  }
+
+  /** The same object, typed with the fields of `type` (throws if it is not one). */
+  as<T extends DocType>(type: T): MarkdownObject<z.infer<T>> {
+    if (!this.is(type))
+      throw new Error(`"${this.filePath ?? this.path}" is a "${this.type.name}".`);
+    return this as unknown as MarkdownObject<z.infer<T>>;
   }
 
   /** Ancestors from the root down to the parent. */
@@ -182,28 +207,23 @@ export class MarkdownObject {
   }
 
   /** Children (or descendants with `deep`) of a type. */
-  childrenOf(type: string, deep = false): MarkdownObject[] {
+  childrenOf(type: DocType | string, deep = false): MarkdownObject[] {
     return (deep ? this.descendants() : this.children).filter((c) => c.is(type));
   }
 
-  /** Calls a method declared by the type (or one of its ancestors). */
+  /** Calls a method of the type (or of one of its ancestors). */
   call<R = unknown>(method: string, ...args: unknown[]): R {
-    if (!this.invoker) {
-      throw new Error(
-        `"${this.path || "/"}" is not bound to an engine: create it with MdHierarchyEngine.`,
-      );
-    }
-    return this.invoker(this, method, args) as R;
+    return invoke(this as MarkdownObject, method, args) as R;
   }
 
-  /** Names of the methods declared by the type. */
+  /** Names of the methods of the type. */
   get methods(): string[] {
     return Object.keys(this.type.methods);
   }
 
   toJSON(): Record<string, unknown> {
     return {
-      type: this.type.label,
+      type: this.type.name,
       path: this.path,
       form: this.form,
       id: this.id,
@@ -214,7 +234,7 @@ export class MarkdownObject {
   }
 }
 
-/** Members of `MarkdownObject` that a declared method cannot shadow. */
+/** Members of `MarkdownObject` that a method cannot shadow. */
 export const RESERVED_MEMBERS: ReadonlySet<string> = new Set([
   ...Object.getOwnPropertyNames(MarkdownObject.prototype),
   "type",
@@ -230,8 +250,18 @@ export const RESERVED_MEMBERS: ReadonlySet<string> = new Set([
   "slot",
   "children",
   "attachments",
-  "index",
-  "invoker",
-  "identityKey",
+  "context",
   "analysisCache",
 ]);
+
+/** Binds the methods of the type as properties of the object (`talk.toBibtex()`). */
+export function bindMethods(object: MarkdownObject): void {
+  for (const name of Object.keys(object.type.methods)) {
+    if (RESERVED_MEMBERS.has(name)) continue;
+    Object.defineProperty(object, name, {
+      value: (...args: unknown[]) => invoke(object, name, args),
+      enumerable: false,
+      configurable: true,
+    });
+  }
+}

@@ -1,47 +1,35 @@
-/** The three example hierarchies of `examples/`, on disk, with their runtimes. */
+/** The three example hierarchies of `examples/`, on disk. */
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
-import { registerConference } from "../examples/conference/runtime.ts";
-import { registerEugenia } from "../examples/eugenia/runtime.ts";
-import { registerPortfolio } from "../examples/portfolio/runtime.ts";
-import { MdHierarchyEngine, type AiProvider, type MarkdownObject } from "../src/index.ts";
-import { fsSource, nodeFetcher, toSchemaUri } from "../src/node.ts";
+import conference, { Session, Talk } from "../examples/conference/schema.ts";
+import eugenia from "../examples/eugenia/schema.ts";
+import portfolio from "../examples/portfolio/schema.ts";
+import { Work } from "../examples/shared/biblio.ts";
+import { validate, type AiProvider, type MarkdownObject, type Schema } from "../src/index.ts";
+import { fsSource } from "../src/node.ts";
 import { codes } from "./helpers.ts";
 
 const examples = fileURLToPath(new URL("../examples/", import.meta.url));
 const temps: string[] = [];
 afterAll(() => Promise.all(temps.map((d) => rm(d, { recursive: true, force: true }))));
 
-async function load(
-  name: string,
-  content: string,
-  schema: string,
-  options: { ai?: AiProvider; dir?: string } = {},
-) {
-  const engine = new MdHierarchyEngine({
-    fetcher: nodeFetcher(),
-    ...(options.ai ? { ai: options.ai } : {}),
-  });
-  if (name === "portfolio") registerPortfolio(engine);
-  if (name === "conference") registerConference(engine);
-  if (name === "eugenia") registerEugenia(engine);
-  const resolved = await engine.resolveSchema(toSchemaUri(join(examples, name, schema)));
-  const { hierarchy, report } = await engine.validate(
-    resolved,
-    fsSource(options.dir ?? join(examples, name, content)),
+function load(schema: Schema, dir: string, ai?: AiProvider) {
+  return validate(
+    schema,
+    fsSource(dir.startsWith("/") ? dir : join(examples, dir)),
+    ai ? { ai } : {},
   );
-  return { engine, hierarchy, report };
 }
 
 /** A writable copy of an example, to break it. */
-async function copy(name: string, content: string): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), "md-schema-oop-"));
-  temps.push(dir);
-  await cp(join(examples, name, content), dir, { recursive: true });
-  return dir;
+async function copy(dir: string): Promise<string> {
+  const target = await mkdtemp(join(tmpdir(), "md-schema-oop-"));
+  temps.push(target);
+  await cp(join(examples, dir), target, { recursive: true });
+  return target;
 }
 
 async function write(dir: string, path: string, text: string): Promise<void> {
@@ -55,16 +43,16 @@ async function edit(dir: string, path: string, change: (text: string) => string)
 }
 
 describe("portfolio", () => {
-  it("validates, with polymorphic works and federated types", async () => {
-    const { report, hierarchy } = await load("portfolio", "site", "portfolio.schema.yaml");
+  it("validates, with polymorphic works and shared types", async () => {
+    const { report, hierarchy } = await load(portfolio, "portfolio/site");
     expect(report.diagnostics).toEqual([]);
     const root = hierarchy.root;
-    expect(root.type.ancestry.map((t) => t.label)).toEqual([
+    expect(root.type.ancestry.map((t) => t.name)).toEqual([
       "Portfolio",
       "people:Author",
       "people:Person",
     ]);
-    expect(root.childrenOf("biblio:Work").map((w) => w.type.label)).toEqual([
+    expect(root.childrenOf(Work).map((w) => w.type.name)).toEqual([
       "biblio:Article",
       "biblio:Book",
     ]);
@@ -80,32 +68,31 @@ describe("portfolio", () => {
         return { tagline: "Typed documents", summary: "Camille Durand studies typed Markdown." };
       },
     };
-    const { hierarchy } = await load("portfolio", "site", "portfolio.schema.yaml", { ai });
-    const root = hierarchy.root;
-    const bibliography = root.call<string>("bibliography");
+    const { hierarchy } = await load(portfolio, "portfolio/site", ai);
+    const bibliography = hierarchy.root.call<string>("bibliography");
     expect(bibliography.startsWith("@book{typed-markdown,")).toBe(true);
     expect(bibliography).toContain("author = {Camille Durand and Inès Garcia}");
-    await expect(root.call("pitch", "students")).resolves.toEqual({
+    await expect(hierarchy.root.call("pitch", "students")).resolves.toEqual({
       tagline: "Typed documents",
       summary: "Camille Durand studies typed Markdown.",
     });
   });
 
   it("reports a work citing an unknown author", async () => {
-    const dir = await copy("portfolio", "site");
+    const dir = await copy("portfolio/site");
     await edit(dir, "works/federated-schemas.md", (t) => t.replace("ines-garcia", "nobody"));
-    const { report } = await load("portfolio", "site", "portfolio.schema.yaml", { dir });
+    const { report } = await load(portfolio, dir);
     expect(codes(report.errors)).toEqual(["UNKNOWN_REF"]);
   });
 });
 
 describe("conference", () => {
   it("validates its composition", async () => {
-    const { report, hierarchy } = await load("conference", "event", "conference.schema.yaml");
+    const { report, hierarchy } = await load(conference, "conference/event");
     expect(report.diagnostics).toEqual([]);
-    const conference = hierarchy.root;
-    expect(conference.childrenOf("Session").map((s) => s.title)).toEqual(["Opening", "Workshops"]);
-    expect(conference.childrenOf("Talk", true)).toHaveLength(4);
+    const root = hierarchy.root;
+    expect(root.childrenOf(Session).map((s) => s.title)).toEqual(["Opening", "Workshops"]);
+    expect(root.childrenOf(Talk, true)).toHaveLength(4);
     // Talks inherit the language of their session, which inherits the conference's.
     expect(hierarchy.get("schemas-in-ci")!.get("language")).toBe("en");
     expect(hierarchy.get("hands-on-federation")!.get("language")).toBe("fr");
@@ -114,26 +101,27 @@ describe("conference", () => {
     ]);
   });
 
-  it("runs the formal checks and the native methods", async () => {
-    const { hierarchy } = await load("conference", "event", "conference.schema.yaml");
-    const conference = hierarchy.root;
-    expect(conference.call("checkPrerequisites")).toBe(true);
-    expect(conference.call("checkDates")).toEqual({ ok: true });
-    for (const session of conference.childrenOf("Session"))
+  it("runs the formal checks and the methods", async () => {
+    const { hierarchy } = await load(conference, "conference/event");
+    const root = hierarchy.root;
+    expect(root.call("checkPrerequisites")).toEqual({ ok: true });
+    expect(root.call("checkDates")).toEqual({ ok: true });
+    for (const session of root.childrenOf(Session))
       expect(session.call("checkSchedule")).toEqual({ ok: true });
-    expect(conference.call<string>("program").split("\n").slice(0, 3)).toEqual([
+    expect(root.call<string>("program").split("\n").slice(0, 3)).toEqual([
       "Opening · Auditorium",
       "  09:00  Documents Are Objects — Camille Durand (keynote, en)",
       "  10:00  Schemas in Continuous Integration — Noah Bernard (talk, en)",
     ]);
     const talk = hierarchy.get("keynote-typed-markdown")!;
     expect(talk.call<string>("toBibtex")).toContain("@inproceedings{keynote-typed-markdown,");
+    expect(talk.call<string>("citation")).toBe("Camille Durand. Documents Are Objects. 2027.");
     // No AI provider: the deterministic fallback answers.
     await expect(talk.call("abstractFor", "students")).resolves.toEqual({ abstract: talk.lead });
   });
 
   it("detects overlapping talks and cyclic prerequisites", async () => {
-    const dir = await copy("conference", "event");
+    const dir = await copy("conference/event");
     await edit(dir, "program/opening/schemas-in-ci.md", (t) => t.replace("T10:00:00", "T09:45:00"));
     await edit(dir, "program/opening/keynote-typed-markdown.md", (t) =>
       t.replace(
@@ -141,13 +129,10 @@ describe("conference", () => {
         "books: [typed-markdown]\nprerequisites: [hands-on-federation]",
       ),
     );
-    const { report, hierarchy } = await load("conference", "event", "conference.schema.yaml", {
-      dir,
-    });
+    const { report, hierarchy } = await load(conference, dir);
     expect(codes(report.errors)).toEqual(["CYCLE_DETECTED"]);
-    expect(hierarchy.root.call("checkPrerequisites")).toBe(false);
-    const opening = hierarchy.root.childrenOf("Session")[0]!;
-    expect(opening.call("checkSchedule")).toMatchObject({
+    expect(hierarchy.root.call("checkPrerequisites")).toMatchObject({ ok: false });
+    expect(hierarchy.root.childrenOf(Session)[0]!.call("checkSchedule")).toMatchObject({
       ok: false,
       message: '"Documents Are Objects" overlaps "Schemas in Continuous Integration"',
     });
@@ -156,23 +141,17 @@ describe("conference", () => {
 
 describe("eugenia", () => {
   it("validates the demo wiki of eugenia", async () => {
-    const { report, hierarchy } = await load("eugenia", "demo-wiki", "eugenia.schema.yaml");
+    const { report, hierarchy } = await load(eugenia, "eugenia/demo-wiki");
     // The demo wiki has a knowledge item that "needs a source", on purpose.
     expect(report.diagnostics.map((d) => `${d.code} ${d.path}`)).toEqual([
       "RECOMMENDED_FIELD wiki/science/astronomy/first-exoplanet/index.md",
     ]);
     const count = (type: string) => hierarchy.ofType(type).length;
-    expect([
-      count("Category"),
-      count("Knowledge"),
-      count("Flashcard"),
-      count("Source"),
-      count("Section"),
-    ]).toEqual([6, 6, 7, 4, 4]);
-    expect(hierarchy.ofType("Discussion")).toHaveLength(4);
+    expect(
+      ["Category", "Knowledge", "Flashcard", "Source", "Section", "Discussion"].map(count),
+    ).toEqual([6, 6, 7, 4, 4, 4]);
     // Categories are ordered by `order`, then title.
-    const wiki = hierarchy.root.children[0]!;
-    expect(wiki.childrenOf("Category").map((c) => c.title)).toEqual([
+    expect(hierarchy.root.children[0]!.childrenOf("Category").map((c) => c.title)).toEqual([
       "Religion and beliefs",
       "Science",
       "Philosophy and thought",
@@ -181,7 +160,7 @@ describe("eugenia", () => {
   });
 
   it("brings the behaviour of the data model as methods", async () => {
-    const { hierarchy } = await load("eugenia", "demo-wiki", "eugenia.schema.yaml");
+    const { hierarchy } = await load(eugenia, "eugenia/demo-wiki");
     const blackMoon = hierarchy.get("01M6GA4610GKWKVM8WDX8DG6R2")!;
     expect(blackMoon.call("learningTargets")).toEqual(["Black Moon"]);
     const card = blackMoon.children[0]!;
@@ -193,7 +172,7 @@ describe("eugenia", () => {
     // Visibility is inherited: the flashcard declares none, its knowledge item is public.
     expect(card.get("visibility")).toBe("public");
     const article = hierarchy.get("01M6BK4140P9T3R69AH4Y8K1PA")!;
-    expect((article.call("filedIn") as MarkdownObject).title).toBe("Religion and beliefs");
+    expect(article.call<MarkdownObject>("filedIn").title).toBe("Religion and beliefs");
     expect(article.call<string>("toBibtex")).toBe(
       "@article{01M6BK4140P9T3R69AH4Y8K1PA,\n  title = {Article on Lilith},\n  author = {Jane Doe},\n  year = {2019},\n  url = {https://example.org/lilith}\n}",
     );
@@ -204,7 +183,7 @@ describe("eugenia", () => {
   });
 
   it("reports a public page under a private one, a misplaced page and a wrong summary", async () => {
-    const dir = await copy("eugenia", "demo-wiki");
+    const dir = await copy("eugenia/demo-wiki");
     await edit(dir, "wiki/history/index.md", (t) =>
       t.replace(/visibility: \w+/, "visibility: private"),
     );
@@ -221,13 +200,13 @@ describe("eugenia", () => {
     await edit(dir, "wiki/science/_summary.md", (t) =>
       t.replace("scope: private", "scope: public"),
     );
-    const { report } = await load("eugenia", "demo-wiki", "eugenia.schema.yaml", { dir });
+    const { report } = await load(eugenia, dir);
     expect(report.diagnostics.map((d) => d.code).sort()).toEqual(
       [
         "ANCESTOR_CONSTRAINT",
-        "INVALID_ENUM_VALUE",
-        "MISSING_HEADING",
-        "MISSING_HEADING",
+        "INVALID_VALUE",
+        "MISSING_SECTION",
+        "MISSING_SECTION",
         "RECOMMENDED_FIELD",
         "RECOMMENDED_FIELD",
         "UNEXPECTED_CHILD",

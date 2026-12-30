@@ -16,7 +16,8 @@
     "rewriteRelativeImportExtensions": true,
     "erasableSyntaxOnly": true,
     "noEmit": true,
+    "jsx": "react-jsx",
     "types": ["node"]
   },
-  "include": ["src", "test", "examples", "vitest.config.ts"]
+  "include": ["src", "test", "examples", "demo", "vitest.config.ts"]
 }

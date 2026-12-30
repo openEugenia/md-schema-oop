@@ -1,7 +1,7 @@
 {
   "name": "md-schema-oop",
   "version": "0.1.0",
-  "description": "Model, federate and run hierarchies of Markdown documents as typed objects.",
+  "description": "Hierarchies of Markdown documents as typed objects, with Zod: types, inheritance, references, rules, methods and a graph view.",
   "license": "MIT",
   "type": "module",
   "packageManager": "pnpm@10.34.9",
@@ -14,11 +14,13 @@
   },
   "keywords": [
     "markdown",
+    "zod",
     "schema",
     "frontmatter",
     "validation",
     "local-first",
-    "knowledge-graph"
+    "knowledge-graph",
+    "react-flow"
   ],
   "exports": {
     ".": {
@@ -28,6 +30,14 @@
     "./node": {
       "types": "./dist/node.d.ts",
       "default": "./dist/node.js"
+    },
+    "./graph": {
+      "types": "./dist/graph/index.d.ts",
+      "default": "./dist/graph/index.js"
+    },
+    "./react": {
+      "types": "./dist/react/index.d.ts",
+      "default": "./dist/react/index.js"
     }
   },
   "types": "./dist/index.d.ts",
@@ -35,17 +45,20 @@
     "md-schema-oop": "dist/cli.js"
   },
   "files": [
-    "dist",
-    "examples/shared"
+    "dist"
   ],
-  "sideEffects": false,
+  "sideEffects": [
+    "*.css"
+  ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json",
     "test": "vitest run",
     "test:watch": "vitest",
     "cli": "node --experimental-strip-types --no-warnings src/cli.ts",
-    "examples": "pnpm cli validate examples/portfolio/site --schema examples/portfolio/portfolio.schema.yaml && pnpm cli validate examples/conference/event --schema examples/conference/conference.schema.yaml && pnpm cli validate examples/eugenia/demo-wiki --schema examples/eugenia/eugenia.schema.yaml",
+    "examples": "pnpm cli validate examples/portfolio/site --schema examples/portfolio/schema.ts && pnpm cli validate examples/conference/event --schema examples/conference/schema.ts && pnpm cli validate examples/eugenia/demo-wiki --schema examples/eugenia/schema.ts",
+    "demo": "vite --config demo/vite.config.ts",
+    "demo:build": "vite build --config demo/vite.config.ts",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "prepublishOnly": "pnpm typecheck && pnpm test && pnpm build"
@@ -54,11 +67,36 @@
     "mdast-util-from-markdown": "^2.1.0",
     "yaml": "^2.9.1"
   },
+  "peerDependencies": {
+    "zod": "^4.6.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "@xyflow/react": "^12.0.0"
+  },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": true
+    },
+    "react-dom": {
+      "optional": true
+    },
+    "@xyflow/react": {
+      "optional": true
+    }
+  },
   "devDependencies": {
     "@types/mdast": "^4.0.4",
     "@types/node": "^24.19.2",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "@xyflow/react": "^12.12.1",
     "prettier": "^3.10.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "typescript": "^7.0.2",
-    "vitest": "^5.1.0"
+    "vite": "^8.4.5",
+    "vitest": "^5.1.0",
+    "zod": "^4.6.7"
   }
 }

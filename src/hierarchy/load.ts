@@ -5,11 +5,13 @@
  */
 import { parseMarkdownDocument, type ParsedMarkdown } from "../markdown/document.ts";
 import {
+  bindMethods,
   MarkdownObject,
   type DocumentForm,
   type MarkdownObjectInit,
-  type ObjectIndex,
+  type ObjectContext,
 } from "../objects/markdown-object.ts";
+import type { AiProvider, MethodTrace } from "../objects/methods.ts";
 import {
   basename,
   dirname,
@@ -20,8 +22,8 @@ import {
   normalizePath,
   relativeTo,
 } from "../paths.ts";
-import type { ResolvedSchema } from "../schema/resolver.ts";
-import type { ResolvedSlot, ResolvedType } from "../schema/registry.ts";
+import type { ResolvedSlot, Schema, TypeInfo } from "../schema/define.ts";
+import type { DocType } from "../schema/meta.ts";
 import { SchemaError, type Diagnostic, type Layout } from "../types.ts";
 
 /** A tree of files: a folder on disk, a git tree, an archive, memory… */
@@ -45,28 +47,33 @@ export function memorySource(files: Record<string, string>): FileSource {
 }
 
 export interface LoadOptions {
-  /** Type of the root folder (default: the `root` of the module). */
-  rootType?: string;
+  /** Type of the root folder (default: the `root` of the schema). */
+  rootType?: DocType | string;
   /** Subfolder of the source to load as the root (default: the whole source). */
   root?: string;
+  /** Model behind the `ai` methods. */
+  ai?: AiProvider;
+  /** Receives a trace of every method call. */
+  onTrace?: (trace: MethodTrace) => void;
 }
 
-export class Hierarchy implements ObjectIndex {
+export class Hierarchy implements ObjectContext {
   readonly byId = new Map<string, MarkdownObject>();
   /** Objects by folder path, file path and `index.md` path. */
   readonly byPath = new Map<string, MarkdownObject>();
   readonly objects: MarkdownObject[] = [];
   readonly identity: string;
-
-  readonly schema: ResolvedSchema;
+  readonly schema: Schema;
   readonly root: MarkdownObject;
   /** Every file of the hierarchy (paths relative to its root). */
   readonly files: ReadonlySet<string>;
   /** Problems found while typing the tree. */
   readonly diagnostics: Diagnostic[];
+  ai?: AiProvider;
+  onTrace?: (trace: MethodTrace) => void;
 
   constructor(
-    schema: ResolvedSchema,
+    schema: Schema,
     root: MarkdownObject,
     files: ReadonlySet<string>,
     diagnostics: Diagnostic[],
@@ -75,7 +82,7 @@ export class Hierarchy implements ObjectIndex {
     this.root = root;
     this.files = files;
     this.diagnostics = diagnostics;
-    this.identity = schema.module.identity;
+    this.identity = schema.identity;
   }
 
   get(id: string): MarkdownObject | undefined {
@@ -91,7 +98,7 @@ export class Hierarchy implements ObjectIndex {
   }
 
   /** Documents of a type (subtypes included). */
-  ofType(type: string): MarkdownObject[] {
+  ofType(type: DocType | string): MarkdownObject[] {
     return this.objects.filter((o) => o.is(type));
   }
 
@@ -112,7 +119,7 @@ function formLayout(form: DocumentForm): Exclude<Layout, "any"> {
   return form === "file" ? "file" : "folder";
 }
 
-function accepts(type: ResolvedType, form: DocumentForm): boolean {
+function accepts(type: TypeInfo, form: DocumentForm): boolean {
   return type.layout === "any" || type.layout === formLayout(form);
 }
 
@@ -151,17 +158,15 @@ function sortChildren(parent: MarkdownObject, field: string): void {
 }
 
 export async function loadHierarchy(
-  schema: ResolvedSchema,
+  schema: Schema,
   source: FileSource,
   options: LoadOptions = {},
-  onObject?: (object: MarkdownObject) => void,
 ): Promise<Hierarchy> {
-  const { module, registry } = schema;
   const rootDir = normalizePath(options.root ?? "");
-  const rootType = options.rootType ? schema.type(options.rootType) : schema.rootType;
+  const rootType = options.rootType ? schema.type(options.rootType) : schema.root;
   if (!rootType) {
     throw new SchemaError(
-      `The schema "${schema.uri}" names no root type: set "root" in the module or pass rootType.`,
+      `The schema "${schema.name}" names no root type: set "root" or pass rootType.`,
     );
   }
   const listed = (await source.list()).map(normalizePath).filter((p) => p !== "");
@@ -171,7 +176,7 @@ export async function loadHierarchy(
     .sort();
   const files = new Set(all);
   const indexDirs = new Set(all.filter((p) => basename(p) === "index.md").map((p) => dirname(p)));
-  const ignore = module.ignore;
+  const ignore = schema.ignore;
   const diagnostics: Diagnostic[] = [];
   const read = (path: string): Promise<string> => source.read(joinPath(rootDir, path));
 
@@ -179,22 +184,22 @@ export async function loadHierarchy(
     file ? parseMarkdownDocument(await read(file), file) : undefined;
 
   const build = (
-    type: ResolvedType,
+    type: TypeInfo,
     form: DocumentForm,
     path: string,
     file?: string,
     document?: ParsedMarkdown,
   ): MarkdownObject => {
-    const init: MarkdownObjectInit = { type, form, path, identity: module.identity };
+    const init: MarkdownObjectInit = { type, form, path };
     if (file) init.filePath = file;
     if (document) init.document = document;
     return new MarkdownObject(init);
   };
 
-  const discriminatorOf = (object: {
+  const discriminatorOf = (doc: {
     frontmatter: Readonly<Record<string, unknown>>;
   }): string | undefined => {
-    const value = object.frontmatter[module.discriminatorKey];
+    const value = doc.frontmatter[schema.discriminatorKey];
     return typeof value === "string" && value.trim() !== "" ? value.trim() : undefined;
   };
 
@@ -205,9 +210,9 @@ export async function loadHierarchy(
     diagnostics.push({
       level: "warning",
       code: "MISSING_INDEX",
-      message: `The root folder has no index.md (required by "${rootType.label}").`,
+      message: `The root folder has no index.md (required by "${rootType.name}").`,
       path: "index.md",
-      type: rootType.label,
+      type: rootType.name,
     });
   }
 
@@ -217,7 +222,7 @@ export async function loadHierarchy(
     form: DocumentForm,
     discriminator: string | undefined,
     path: string,
-  ): ResolvedType => {
+  ): TypeInfo => {
     const fits = slot.candidates.filter((t) => accepts(t, form));
     const fallback =
       (slot.default && accepts(slot.default, form) ? slot.default : undefined) ??
@@ -227,25 +232,30 @@ export async function loadHierarchy(
     const matching = slot.candidates.filter((t) => t.discriminator.includes(discriminator));
     const best = matching.find((t) => accepts(t, form)) ?? matching[0];
     if (best) return best;
-    const elsewhere = registry.byDiscriminator(discriminator);
+    const elsewhere = schema.byDiscriminator(discriminator);
     if (elsewhere[0]) {
       diagnostics.push({
         level: "error",
         code: "INVALID_CHILD_TYPE",
-        message: `"${path}" is a "${elsewhere[0].label}", which is not accepted here (expected ${slot.types.map((t) => t.label).join(" or ")}).`,
+        message: `"${path}" is a "${elsewhere[0].name}", which is not accepted here (expected ${slot.types.map((t) => t.name).join(" or ")}).`,
         path,
-        type: elsewhere[0].label,
+        type: elsewhere[0].name,
       });
       return elsewhere[0];
     }
     diagnostics.push({
       level: "error",
       code: "UNKNOWN_TYPE",
-      message: `"${path}" declares the unknown type "${discriminator}": it is read as a "${fallback.label}".`,
+      message: `"${path}" declares the unknown type "${discriminator}": it is read as a "${fallback.name}".`,
       path,
-      type: fallback.label,
+      type: fallback.name,
     });
     return fallback;
+  };
+
+  const attach = (parent: MarkdownObject, child: MarkdownObject): void => {
+    child.parent = parent;
+    parent.children.push(child);
   };
 
   const process = async (parent: MarkdownObject): Promise<void> => {
@@ -292,8 +302,9 @@ export async function loadHierarchy(
           candidate.form === "file"
             ? claimedFiles.has(candidate.rel)
             : claimedFolders.includes(candidate.rel)
-        )
+        ) {
           continue;
+        }
         if (insideClaimed(candidate.rel)) continue;
         if (!matchPattern(slot.pattern, candidate.rel, ignore)) continue;
         if (!slot.candidates.some((t) => accepts(t, candidate.form))) continue;
@@ -312,9 +323,9 @@ export async function loadHierarchy(
           diagnostics.push({
             level: "warning",
             code: "INVALID_LAYOUT",
-            message: `"${path}" is stored as a ${candidate.form === "file" ? "file" : "folder"}, but a "${type.label}" is a ${type.layout}.`,
+            message: `"${path}" is stored as a ${candidate.form === "file" ? "file" : "folder"}, but a "${type.name}" is a ${type.layout}.`,
             path,
-            type: type.label,
+            type: type.name,
           });
         }
         if (candidate.form === "virtual" && type.index === "required") {
@@ -323,13 +334,13 @@ export async function loadHierarchy(
             code: "MISSING_INDEX",
             message: `The folder "${path}" contains documents but no index.md.`,
             path,
-            type: type.label,
+            type: type.name,
           });
         }
       }
     }
 
-    // Folders that no slot accepts: still documents, reported.
+    // Folders that no slot accepts: still documents when their type is known, and reported.
     for (const candidate of ordered) {
       if (candidate.form === "file" || candidate.rel.includes("/")) continue;
       if (claimedFolders.includes(candidate.rel) || consumed.has(candidate.rel)) continue;
@@ -337,20 +348,19 @@ export async function loadHierarchy(
       const path = joinPath(dir, candidate.rel);
       const probe = await readDocument(candidate.file);
       const discriminator = probe ? discriminatorOf(probe) : undefined;
-      const type = discriminator ? registry.byDiscriminator(discriminator)[0] : undefined;
+      const type = discriminator ? schema.byDiscriminator(discriminator)[0] : undefined;
       diagnostics.push({
         level: "warning",
         code: "UNEXPECTED_CHILD",
         message:
           parent.type.children.length === 0
-            ? `"${path}" is stored under "${parent.filePath ?? (parent.path || "/")}", a "${parent.type.label}", which has no children.`
-            : `"${path}" is not at a position "${parent.type.label}" declares for its children (${parent.type.children.map((s) => s.pattern).join(", ")}).`,
+            ? `"${path}" is stored under "${parent.filePath ?? (parent.path || "/")}", a "${parent.type.name}", which has no children.`
+            : `"${path}" is not at a position "${parent.type.name}" declares for its children (${parent.type.children.map((s) => s.pattern).join(", ")}).`,
         path,
-        type: parent.type.label,
+        type: parent.type.name,
       });
       if (type && candidate.form === "folder") {
-        const child = build(type, "folder", path, candidate.file, probe);
-        attach(parent, child);
+        attach(parent, build(type, "folder", path, candidate.file, probe));
         claimedFolders.push(candidate.rel);
       }
     }
@@ -365,20 +375,18 @@ export async function loadHierarchy(
       parent.attachments.push(joinPath(dir, rel));
     }
 
-    if (module.orderBy) sortChildren(parent, module.orderBy);
+    if (schema.orderBy) sortChildren(parent, schema.orderBy);
     for (const child of parent.children) await process(child);
-  };
-
-  const attach = (parent: MarkdownObject, child: MarkdownObject): void => {
-    child.parent = parent;
-    parent.children.push(child);
   };
 
   await process(root);
 
   const hierarchy = new Hierarchy(schema, root, files, diagnostics);
+  if (options.ai) hierarchy.ai = options.ai;
+  if (options.onTrace) hierarchy.onTrace = options.onTrace;
   const register = (object: MarkdownObject): void => {
-    object.index = hierarchy;
+    object.context = hierarchy;
+    bindMethods(object);
     hierarchy.objects.push(object);
     hierarchy.byPath.set(object.path, object);
     if (object.filePath) hierarchy.byPath.set(object.filePath, object);
@@ -391,12 +399,11 @@ export async function loadHierarchy(
           code: "DUPLICATE_ID",
           message: `The identifier "${id}" is used by "${other.filePath}" and "${object.filePath}".`,
           path: object.filePath ?? object.path,
-          type: object.type.label,
-          field: module.identity,
+          type: object.type.name,
+          field: schema.identity,
         });
       } else hierarchy.byId.set(id, object);
     }
-    onObject?.(object);
     for (const child of object.children) register(child);
   };
   register(root);

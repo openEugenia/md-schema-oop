@@ -1,12 +1,12 @@
 /**
- * Hierarchy pass: every document against its type, then what needs the whole tree —
- * references, files, internal links, cardinality of children, and the declarative rules
- * (ancestors, acyclic, unique).
+ * Hierarchy pass: every document against its type (with references and files resolved), then
+ * what needs the whole tree — internal links, cardinality of children, and the declarative
+ * rules (ancestors, acyclic, unique).
  */
-import { stableStringify } from "../digest.ts";
 import type { MarkdownObject } from "../objects/markdown-object.ts";
 import { dirname, joinPath, normalizePath } from "../paths.ts";
-import type { ResolvedRule } from "../schema/registry.ts";
+import type { TypeInfo } from "../schema/define.ts";
+import { findCyclesIn, type RuleDef } from "../schema/meta.ts";
 import { report, type Diagnostic, type Level, type ValidationReport } from "../types.ts";
 import { checkDocument } from "../validate/document.ts";
 import type { Hierarchy } from "./load.ts";
@@ -41,13 +41,27 @@ export function resolveLink(fromFile: string, url: string): { path: string; hash
   return { path: target, hash };
 }
 
+/** Documents an object links to (internal links that resolve to a document). */
+export function linkedDocuments(hierarchy: Hierarchy, object: MarkdownObject): MarkdownObject[] {
+  const out = new Set<MarkdownObject>();
+  for (const link of object.links) {
+    const target = resolveLink(object.filePath ?? joinPath(object.dir, "index.md"), link.url);
+    const linked = target ? hierarchy.at(target.path) : undefined;
+    if (linked && linked !== object) out.add(linked);
+  }
+  return [...out];
+}
+
 function label(o: MarkdownObject): string {
   return o.filePath ?? (o.path || "/");
 }
 
+function same(a: unknown, b: unknown): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
 export function validateHierarchy(hierarchy: Hierarchy): ValidationReport {
   const { schema, files } = hierarchy;
-  const { module, registry } = schema;
   const diagnostics: Diagnostic[] = [...hierarchy.diagnostics];
   const push = (
     o: MarkdownObject,
@@ -56,63 +70,31 @@ export function validateHierarchy(hierarchy: Hierarchy): ValidationReport {
     message: string,
     extra: Partial<Diagnostic> = {},
   ): void => {
-    diagnostics.push({ level, code, message, path: label(o), type: o.type.label, ...extra });
+    diagnostics.push({ level, code, message, path: label(o), type: o.type.name, ...extra });
   };
+  const isA = (o: MarkdownObject, types: readonly TypeInfo[]): boolean =>
+    types.some((t) => o.is(t));
 
   for (const object of hierarchy.objects) {
-    // 1. The document itself.
+    // 1. The document itself, with its references and files.
     if (object.form !== "virtual" && object.document) {
-      const check = checkDocument(object.type, object.document, module, object.analysis);
-      diagnostics.push(...check.diagnostics);
-      for (const ref of check.refs) {
-        const target = hierarchy.get(ref.value);
-        const extra: Partial<Diagnostic> = { field: ref.field };
-        if (ref.origin) extra.origin = ref.origin;
-        if (!target) {
-          push(
-            object,
-            ref.level,
-            "UNKNOWN_REF",
-            `"${ref.field}" refers to an unknown document "${ref.value}".`,
-            extra,
-          );
-          continue;
-        }
-        const accepted = ref.to.map((id) => registry.get(id)).filter((t) => t !== undefined);
-        if (accepted.length > 0 && !accepted.some((t) => target.is(t))) {
-          push(
-            object,
-            ref.level,
-            "INVALID_REF_TYPE",
-            `"${ref.field}" refers to "${target.title}", a "${target.type.label}" (expected ${accepted.map((t) => t.label).join(" or ")}).`,
-            extra,
-          );
-        }
-      }
-      for (const file of check.files) {
-        const path = normalizePath(joinPath(object.dir, file.value));
-        if (!files.has(path)) {
-          push(
-            object,
-            file.level,
-            "FILE_NOT_FOUND",
-            `"${file.field}" names the file "${file.value}", which cannot be found.`,
-            { field: file.field },
-          );
-        }
-      }
+      diagnostics.push(
+        ...checkDocument(object.type, object.document, schema, object.analysis, {
+          lookup: (id) => hierarchy.get(id),
+          fileExists: (relative) => files.has(normalizePath(joinPath(object.dir, relative))),
+        }),
+      );
 
       // 2. Internal links.
       for (const link of object.links) {
         const target = resolveLink(object.filePath ?? joinPath(object.dir, "index.md"), link.url);
         if (!target) continue;
         const linked = hierarchy.at(target.path);
-        const exists = linked !== undefined || files.has(target.path);
-        if (!exists) {
-          if (module.brokenLinks !== "ignore") {
+        if (!linked && !files.has(target.path)) {
+          if (schema.brokenLinks !== "ignore") {
             push(
               object,
-              module.brokenLinks,
+              schema.brokenLinks,
               "BROKEN_LINK",
               `Broken link to "${link.url}" (line ${link.line}).`,
             );
@@ -121,7 +103,7 @@ export function validateHierarchy(hierarchy: Hierarchy): ValidationReport {
         }
         if (link.kind === "image") continue;
         for (const rule of object.type.links) {
-          if (rule.forbidSelfLink && linked === object) {
+          if (rule.forbidSelf && linked === object) {
             push(
               object,
               rule.level,
@@ -130,13 +112,13 @@ export function validateHierarchy(hierarchy: Hierarchy): ValidationReport {
               { origin: rule.origin },
             );
           }
-          if (rule.targetTypes && !(linked && rule.targetTypes.some((t) => linked.is(t)))) {
+          if (rule.targets && !(linked && isA(linked, rule.targets))) {
             push(
               object,
               rule.level,
               "INVALID_LINK_TARGET_TYPE",
               rule.message ??
-                `The link to "${link.url}" (line ${link.line}) must point to ${rule.targetTypes.map((t) => t.label).join(" or ")}${linked ? `, not to a "${linked.type.label}"` : ""}.`,
+                `The link to "${link.url}" (line ${link.line}) must point to ${rule.targets.map((t) => t.name).join(" or ")}${linked ? `, not to a "${linked.type.name}"` : ""}.`,
               { origin: rule.origin },
             );
           }
@@ -147,22 +129,22 @@ export function validateHierarchy(hierarchy: Hierarchy): ValidationReport {
     // 3. Cardinality of the children, per position.
     for (const slot of object.type.children) {
       const count = object.children.filter((c) => c.slot === slot).length;
-      const where = `"${slot.pattern}" (${slot.types.map((t) => t.label).join(", ")})`;
-      if (slot.minItems !== undefined && count < slot.minItems) {
+      const where = `"${slot.pattern}" (${slot.types.map((t) => t.name).join(", ")})`;
+      if (slot.min !== undefined && count < slot.min) {
         push(
           object,
           "error",
           "MIN_CHILDREN_NOT_MET",
-          `Expected at least ${slot.minItems} child(ren) at ${where}, found ${count}.`,
+          `Expected at least ${slot.min} child(ren) at ${where}, found ${count}.`,
           { origin: slot.origin },
         );
       }
-      if (slot.maxItems !== undefined && count > slot.maxItems) {
+      if (slot.max !== undefined && count > slot.max) {
         push(
           object,
           "error",
           "MAX_CHILDREN_EXCEEDED",
-          `Expected at most ${slot.maxItems} child(ren) at ${where}, found ${count}.`,
+          `Expected at most ${slot.max} child(ren) at ${where}, found ${count}.`,
           { origin: slot.origin },
         );
       }
@@ -172,15 +154,11 @@ export function validateHierarchy(hierarchy: Hierarchy): ValidationReport {
     if (object.form === "virtual") continue;
     for (const rule of object.type.rules) {
       if (rule.rule !== "ancestors") continue;
-      if (stableStringify(object.frontmatter[rule.field]) !== stableStringify(rule.when)) continue;
+      if (!same(object.frontmatter[rule.field], rule.when)) continue;
       const offending = object
         .ancestors()
         .reverse()
-        .find(
-          (a) =>
-            a.type.frontmatter.fields[rule.field] &&
-            stableStringify(a.get(rule.field)) !== stableStringify(rule.expect),
-        );
+        .find((a) => a.type.fieldNames.has(rule.field) && !same(a.get(rule.field), rule.expect));
       if (offending) {
         push(
           object,
@@ -195,7 +173,10 @@ export function validateHierarchy(hierarchy: Hierarchy): ValidationReport {
   }
 
   // 5. Rules over groups of documents (by declaring type and field).
-  const groups = new Map<string, { rule: ResolvedRule; objects: MarkdownObject[] }>();
+  const groups = new Map<
+    string,
+    { rule: RuleDef & { origin: string }; objects: MarkdownObject[] }
+  >();
   for (const object of hierarchy.objects) {
     if (object.form === "virtual") continue;
     for (const rule of object.type.rules) {
@@ -213,7 +194,7 @@ export function validateHierarchy(hierarchy: Hierarchy): ValidationReport {
         const value = o.get(rule.field);
         if (value === undefined || value === null || value === "") continue;
         const scope = rule.scope === "global" ? "" : (o.parent?.path ?? "");
-        const key = `${scope}|${stableStringify(value)}`;
+        const key = `${scope}|${JSON.stringify(value)}`;
         buckets.set(key, [...(buckets.get(key) ?? []), o]);
       }
       for (const list of buckets.values()) {
@@ -229,7 +210,7 @@ export function validateHierarchy(hierarchy: Hierarchy): ValidationReport {
         }
       }
     } else if (rule.rule === "acyclic") {
-      for (const cycle of findCycles(objects, rule.field)) {
+      for (const cycle of findCyclesIn(objects, rule.field)) {
         const first = cycle[0]!;
         push(
           first,
@@ -244,26 +225,4 @@ export function validateHierarchy(hierarchy: Hierarchy): ValidationReport {
   }
 
   return report(diagnostics);
-}
-
-/** Cycles of the graph `object → resolve(field)` restricted to `objects` (each reported once). */
-export function findCycles(objects: readonly MarkdownObject[], field: string): MarkdownObject[][] {
-  const inGraph = new Set(objects);
-  const state = new Map<MarkdownObject, "visiting" | "done">();
-  const stack: MarkdownObject[] = [];
-  const cycles: MarkdownObject[][] = [];
-  const visit = (o: MarkdownObject): void => {
-    state.set(o, "visiting");
-    stack.push(o);
-    for (const next of o.resolveAll(field)) {
-      if (!inGraph.has(next)) continue;
-      const s = state.get(next);
-      if (s === "visiting") cycles.push(stack.slice(stack.indexOf(next)));
-      else if (s === undefined) visit(next);
-    }
-    stack.pop();
-    state.set(o, "done");
-  };
-  for (const o of objects) if (!state.has(o)) visit(o);
-  return cycles;
 }

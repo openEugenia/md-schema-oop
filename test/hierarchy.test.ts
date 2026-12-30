@@ -1,58 +1,82 @@
 import { describe, expect, it } from "vitest";
-import { matchPattern, memorySource, type MarkdownObject } from "../src/index.ts";
-import { codes, md, setup, validateFiles } from "./helpers.ts";
+import { z } from "zod";
+import {
+  acyclic,
+  ancestors,
+  defineSchema,
+  file,
+  inherit,
+  loadHierarchy,
+  matchPattern,
+  md as meta,
+  memorySource,
+  ref,
+  slot,
+  unique,
+  type MarkdownObject,
+} from "../src/index.ts";
+import { codes, md, validateFiles } from "./helpers.ts";
 
-const schemas = {
-  "main.yaml": `
-name: main
-root: Site
-orderBy: order
-types:
-  Site:
-    layout: folder
-    index: optional
-    children:
-      - { pattern: "pages/*", types: [Page], default: Article, minItems: 1 }
-      - { pattern: "people/*", types: [Person], maxItems: 2 }
-      - { pattern: _meta, types: [Meta] }
-  Visible:
-    interface: true
-    frontmatter:
-      fields: { visibility: { enum: [public, private], inherit: true, default: private } }
-    rules:
-      - { rule: ancestors, field: visibility, when: public, expect: public }
-  Page:
-    abstract: true
-    implements: [Visible]
-    frontmatter:
-      required: [id]
-      fields:
-        id: string
-        title: string
-        order: number
-        author: ref<Person>
-        related: "ref<Page>[]"
-        attachment: file
-        next: "ref<Page>[]"
-    rules:
-      - { rule: acyclic, field: next }
-      - { rule: unique, field: title, scope: siblings }
-    links:
-      - { forbidSelfLink: true, targetTypes: [Page, Person] }
-  Article:
-    extends: Page
-    layout: folder
-    children: [{ types: [Article, Note] }]
-  Note:
-    extends: Page
-    layout: file
-  Person:
-    layout: file
-    frontmatter: { required: [id, name], fields: { id: string, name: string } }
-  Meta:
-    layout: file
-`,
-};
+const Visible = z
+  .object({ visibility: inherit(z.enum(["public", "private"]).default("private")) })
+  .meta(
+    meta({
+      name: "Visible",
+      interface: true,
+      rules: [ancestors("visibility", { when: "public", expect: "public" })],
+    }),
+  );
+
+const Person = z
+  .object({ id: z.string(), name: z.string() })
+  .meta(meta({ name: "Person", layout: "file" }));
+
+const Page = z
+  .object({
+    ...Visible.shape,
+    id: z.string(),
+    title: z.string().optional(),
+    order: z.number().optional(),
+    author: ref(Person).optional(),
+    related: z.array(ref("Page")).optional(),
+    attachment: file().optional(),
+    next: z.array(ref("Page")).optional(),
+  })
+  .meta(
+    meta({
+      name: "Page",
+      abstract: true,
+      implements: [Visible],
+      rules: [acyclic("next"), unique("title")],
+      links: [{ forbidSelf: true, targets: ["Page", Person] }],
+    }),
+  );
+
+const Article = Page.extend({}).meta(
+  meta({
+    name: "Article",
+    extends: Page,
+    layout: "folder",
+    children: [slot("*", ["Article", "Note"])],
+  }),
+);
+const Note = Page.extend({}).meta(meta({ name: "Note", extends: Page, layout: "file" }));
+const Meta = z.object({}).meta(meta({ name: "Meta", layout: "file" }));
+
+const Site = z.object({}).meta(
+  meta({
+    name: "Site",
+    layout: "folder",
+    index: "optional",
+    children: [
+      slot("pages/*", Page, { default: Article, min: 1 }),
+      slot("people/*", Person, { max: 2 }),
+      slot("_meta", Meta),
+    ],
+  }),
+);
+
+const schema = defineSchema({ name: "site", root: Site, types: [Article, Note], orderBy: "order" });
 
 const site = {
   "README.md": "# Site\n",
@@ -75,40 +99,46 @@ const site = {
 
 function tree(o: MarkdownObject, depth = 0): string[] {
   return [
-    `${"  ".repeat(depth)}${o.type.label} ${o.path || "/"}`,
+    `${"  ".repeat(depth)}${o.type.name} ${o.path || "/"}`,
     ...o.children.flatMap((c) => tree(c, depth + 1)),
   ];
 }
 
 describe("typing by position and discriminator", () => {
   it("builds the typed tree", async () => {
-    const { report, hierarchy } = await validateFiles(schemas, site);
+    const { report, hierarchy } = await validateFiles(schema, site);
     expect(report.diagnostics).toEqual([]);
     expect(tree(hierarchy.root)).toEqual([
       "Site /",
-      "  Article pages/basics", // order: 1
-      "  Article pages/intro", // order: 2
+      "  Article pages/basics",
+      "  Article pages/intro",
       "    Note pages/intro/detail.md",
       "  Person people/ada.md",
-      "  Meta _meta.md", // a reserved name, selected by an explicit pattern
+      "  Meta _meta.md",
     ]);
     expect(hierarchy.root.attachments).toEqual(["README.md"]);
     expect(hierarchy.get("intro")!.attachments).toEqual(["pages/intro/image.png"]);
     expect(hierarchy.get("hidden")).toBeUndefined();
   });
 
-  it("inherits values from the ancestors and uses defaults", async () => {
-    const { hierarchy } = await validateFiles(schemas, site);
-    expect(hierarchy.get("detail")!.get("visibility")).toBe("public");
+  it("inherits values, uses defaults, resolves references and types the fields", async () => {
+    const { hierarchy } = await validateFiles(schema, site);
+    const detail = hierarchy.get("detail")!;
+    expect(detail.get("visibility")).toBe("public");
     expect(hierarchy.get("basics")!.get("visibility")).toBe("private");
-    expect(hierarchy.get("detail")!.resolve("author")).toBe(hierarchy.get("ada"));
-    expect(hierarchy.get("detail")!.is("Visible")).toBe(true);
+    expect(detail.resolve("author")).toBe(hierarchy.get("ada"));
+    expect(detail.references().map((r) => `${r.path}→${r.target?.id}`)).toEqual(["author→ada"]);
+    expect(detail.is(Visible)).toBe(true);
+    expect(detail.is("Page")).toBe(true);
+    const typed = detail.as(Note);
+    expect(typed.fields.author).toBe("ada");
+    expect(() => detail.as(Article)).toThrow(/is a "Note"/);
     expect(hierarchy.at("pages/intro/index.md")).toBe(hierarchy.get("intro"));
-    expect(hierarchy.ofType("Page").map((o) => o.id)).toEqual(["basics", "intro", "detail"]);
+    expect(hierarchy.ofType(Page).map((o) => o.id)).toEqual(["basics", "intro", "detail"]);
   });
 
   it("reports wrong, unknown and unexpected types", async () => {
-    const { report, hierarchy } = await validateFiles(schemas, {
+    const { report, hierarchy } = await validateFiles(schema, {
       ...site,
       "pages/x/index.md": md("type: person\nid: x\nname: X"),
       "pages/y/index.md": md("type: unicorn\nid: y"),
@@ -122,14 +152,14 @@ describe("typing by position and discriminator", () => {
       "MISSING_INDEX",
       "UNEXPECTED_CHILD",
     ]);
-    expect(hierarchy.get("y")!.type.label).toBe("Article");
+    expect(hierarchy.get("y")!.type.name).toBe("Article");
     expect(hierarchy.at("pages/z")!.form).toBe("virtual");
     expect(hierarchy.get("w")!.parent!.path).toBe("pages/z");
     expect(hierarchy.get("draft")!.slot).toBeUndefined();
   });
 
   it("checks the cardinality of children", async () => {
-    const { report } = await validateFiles(schemas, {
+    const { report } = await validateFiles(schema, {
       "people/a.md": md("type: person\nid: a\nname: A"),
       "people/b.md": md("type: person\nid: b\nname: B"),
       "people/c.md": md("type: person\nid: c\nname: C"),
@@ -140,25 +170,26 @@ describe("typing by position and discriminator", () => {
 
 describe("graph checks", () => {
   it("checks references, files and links", async () => {
-    const { report } = await validateFiles(schemas, {
+    const { report } = await validateFiles(schema, {
       ...site,
       "pages/intro/detail.md": md(
         "type: note\nid: detail\nauthor: nobody\nrelated: [ada]\nattachment: missing.pdf",
         "[Myself](detail.md), [nowhere](../gone/index.md), [the readme](../../README.md), [web](https://example.org).",
       ),
     });
-    expect(report.diagnostics.map((d) => `${d.level}:${d.code}`)).toEqual([
-      "error:UNKNOWN_REF",
-      "error:INVALID_REF_TYPE",
-      "error:FILE_NOT_FOUND",
-      "error:SELF_LINK_FORBIDDEN",
-      "warning:BROKEN_LINK",
-      "error:INVALID_LINK_TARGET_TYPE",
+    expect(report.diagnostics.map((d) => `${d.level}:${d.code}:${d.field ?? ""}`)).toEqual([
+      "error:UNKNOWN_REF:author",
+      "error:INVALID_REF_TYPE:related[0]",
+      "error:FILE_NOT_FOUND:attachment",
+      "error:SELF_LINK_FORBIDDEN:",
+      "warning:BROKEN_LINK:",
+      "error:INVALID_LINK_TARGET_TYPE:",
     ]);
+    expect(report.diagnostics[0]!.message).toBe('"author" refers to an unknown document "nobody".');
   });
 
   it("checks ancestors, uniqueness, cycles and identifiers", async () => {
-    const { report } = await validateFiles(schemas, {
+    const { report } = await validateFiles(schema, {
       "pages/secret/index.md": md("id: secret\ntitle: Secret\nvisibility: private\nnext: [leak]"),
       "pages/secret/leak.md": md(
         "type: note\nid: leak\ntitle: Leak\nvisibility: public\nnext: [other]",
@@ -184,21 +215,16 @@ describe("graph checks", () => {
 
 describe("loading", () => {
   it("loads a subfolder of a source and an explicit root type", async () => {
-    const { engine, schema } = await setup(schemas);
-    const hierarchy = await engine.loadHierarchy(
+    const hierarchy = await loadHierarchy(
       schema,
       memorySource({ "site/pages/a/index.md": md("id: a"), "other/x.md": "x" }),
       { root: "site" },
     );
     expect(hierarchy.objects.map((o) => o.path)).toEqual(["", "pages/a"]);
-    const article = await engine.loadHierarchy(
-      schema,
-      memorySource({ "index.md": md("id: top") }),
-      {
-        rootType: "Article",
-      },
-    );
-    expect(article.root.type.label).toBe("Article");
+    const article = await loadHierarchy(schema, memorySource({ "index.md": md("id: top") }), {
+      rootType: Article,
+    });
+    expect(article.root.type.name).toBe("Article");
     expect(article.root.id).toBe("top");
   });
 

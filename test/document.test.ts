@@ -1,134 +1,121 @@
 import { describe, expect, it } from "vitest";
-import { analyzeContent, parseMarkdownDocument } from "../src/index.ts";
-import { codes, md, setup } from "./helpers.ts";
+import { z } from "zod";
+import { analyzeContent, level, md as meta, validateDocument } from "../src/index.ts";
+import { codes, md } from "./helpers.ts";
 
-const schemas = {
-  "main.yaml": `
-name: main
-types:
-  Abstract: { abstract: true }
-  Note:
-    frontmatter:
-      required: [title, date]
-      recommended: [tags]
-      additional: false
-      fields:
-        title: { type: string, maxLength: 40 }
-        date: date
-        at: datetime
-        status: { enum: [draft, final] }
-        stars: { type: integer, min: 0, max: 5 }
-        site: url
-        tags: { type: "string[]", unique: true, maxItems: 3 }
-        slug: { type: string, pattern: "^[a-z-]+$" }
-        meta:
-          type: object
-          required: [source]
-          additional: false
-          fields: { source: string, page: integer }
-        sizes: { type: map, values: number }
-        author: ref<Note>
-    content:
-      lead: required
-      headings:
-        required: [Summary, Expected answer]
-        aliases: { Expected answer: [Réponse attendue] }
-`,
-};
+const Base = z
+  .object({ title: z.string().max(40), year: z.number().int().min(1400) })
+  .meta(meta({ name: "Base", abstract: true }));
 
-async function check(text: string, type = "Note") {
-  const { engine, schema } = await setup(schemas);
-  return engine.validateDocument(schema, parseMarkdownDocument(text, "note.md"), type);
-}
+const Note = Base.extend({
+  date: z.iso.date(),
+  at: z.iso.datetime().optional(),
+  status: z.enum(["draft", "final"]).optional(),
+  site: z.url().optional(),
+  tags: z.array(z.string()).max(3).optional(),
+  slug: z
+    .string()
+    .regex(/^[a-z-]+$/)
+    .optional(),
+  meta: z.strictObject({ source: z.string(), page: z.number().int().optional() }).optional(),
+  draft: level(z.boolean().optional(), "warning"),
+}).meta(
+  meta({
+    name: "Note",
+    extends: Base,
+    recommended: ["tags"],
+    additional: false,
+    content: z.object({
+      lead: z.string().min(1),
+      sections: z.object({ Summary: z.string(), "Expected answer": z.string() }),
+    }),
+    aliases: { "Expected answer": ["Réponse attendue"] },
+  }),
+);
+
+const check = (text: string) => validateDocument(Note, text);
 
 describe("frontmatter", () => {
-  it("accepts a valid document", async () => {
-    const report = await check(
+  it("accepts a valid document", () => {
+    const report = check(
       md(
         `title: Hello
+year: 2026
 date: 2026-12-07
 at: 2026-12-07T09:30:00Z
 status: final
-stars: 4
 site: https://example.org
 tags: [a, b]
 slug: hello-world
 meta: { source: book, page: 12 }
-sizes: { small: 1, large: 3.5 }
-author: other-note
 type: note`,
         "Some lead text.\n\n## Summary\nShort.\n\n## Réponse attendue\nYes.\n",
       ),
     );
     expect(report.diagnostics).toEqual([]);
-    expect(report.valid).toBe(true);
   });
 
-  it("reports each broken contract", async () => {
-    const report = await check(
+  it("reports each broken contract once, with the type that declared it", () => {
+    const report = check(
       md(
         `title: A title that is far too long for the forty characters allowed
+year: 12.5
 date: 2026-02-30
-at: tomorrow
 status: published
-stars: 4.5
 site: example.org
-tags: [a, a, b, c]
+tags: [a, b, c, d]
 slug: Not A Slug
 meta: { page: x, extra: 1 }
-sizes: { small: big }
+draft: maybe
 colour: blue`,
         "## Summary\n",
       ),
     );
-    expect(report.valid).toBe(false);
-    expect(codes(report.diagnostics)).toEqual([
-      "INVALID_LENGTH",
-      "INVALID_FIELD_TYPE",
-      "INVALID_FIELD_TYPE",
-      "INVALID_ENUM_VALUE",
-      "INVALID_FIELD_TYPE",
-      "INVALID_FIELD_TYPE",
-      "TOO_MANY_ITEMS",
-      "DUPLICATE_ITEM",
-      "PATTERN_MISMATCH",
-      "MISSING_FIELD",
-      "INVALID_FIELD_TYPE",
-      "UNKNOWN_FIELD",
-      "INVALID_FIELD_TYPE",
-      "UNKNOWN_FIELD",
-      "MISSING_LEAD",
-      "MISSING_HEADING",
+    expect(
+      report.diagnostics.map((d) => `${d.level}:${d.code}:${d.field ?? ""}:${d.origin}`),
+    ).toEqual([
+      "error:OUT_OF_RANGE:title:Base",
+      "error:INVALID_FIELD_TYPE:year:Base",
+      "error:INVALID_FORMAT:date:Note",
+      "error:INVALID_VALUE:status:Note",
+      "error:INVALID_FORMAT:site:Note",
+      "error:OUT_OF_RANGE:tags:Note",
+      "error:INVALID_FORMAT:slug:Note",
+      "error:MISSING_FIELD:meta.source:Note",
+      "error:INVALID_FIELD_TYPE:meta.page:Note",
+      "error:UNKNOWN_FIELD:meta:Note",
+      "warning:INVALID_FIELD_TYPE:draft:Note",
+      "error:UNKNOWN_FIELD:colour:undefined",
+      "error:MISSING_LEAD:lead:Note",
+      "error:MISSING_SECTION:sections.Expected answer:Note",
     ]);
-    const fields = report.diagnostics.map((d) => d.field).filter(Boolean);
-    expect(fields).toContain("meta.page");
-    expect(fields).toContain("sizes.small");
   });
 
-  it("reports missing and recommended fields", async () => {
-    const report = await check(md("title: Hello"));
-    expect(report.diagnostics.map((d) => `${d.level}:${d.code}:${d.field ?? ""}`)).toEqual([
+  it("reports missing and recommended fields", () => {
+    const report = check(md("title: Hello", "Lead.\n\n## Summary\n\n## Expected answer\n"));
+    expect(report.diagnostics.map((d) => `${d.level}:${d.code}:${d.field}`)).toEqual([
+      "error:MISSING_FIELD:year",
       "error:MISSING_FIELD:date",
       "warning:RECOMMENDED_FIELD:tags",
-      "error:MISSING_LEAD:",
-      "error:MISSING_HEADING:",
-      "error:MISSING_HEADING:",
     ]);
+    expect(report.diagnostics[0]!.message).toBe('The field "year" is required.');
   });
 
-  it("reports a missing or invalid frontmatter", async () => {
-    expect(codes((await check("No frontmatter.\n")).errors)).toEqual([
+  it("reports a missing or invalid frontmatter", () => {
+    expect(codes(check("No frontmatter.\n").errors)).toEqual([
       "MISSING_FRONTMATTER",
-      "MISSING_HEADING",
-      "MISSING_HEADING",
+      "MISSING_SECTION",
+      "MISSING_SECTION",
     ]);
-    expect(codes((await check("---\ntitle: [unclosed\n---\nText\n")).errors)[0]).toBe(
+    expect(codes(check("---\ntitle: [unclosed\n---\nText\n").errors)[0]).toBe(
       "INVALID_FRONTMATTER",
     );
   });
 
-  it("refuses abstract types", async () => {
-    expect(codes((await check(md("title: x"), "Abstract")).errors)).toEqual(["ABSTRACT_TYPE"]);
+  it("refuses abstract types", () => {
+    expect(codes(validateDocument(Base, md("title: x\nyear: 2000")).errors)).toEqual([
+      "ABSTRACT_TYPE",
+    ]);
   });
 });
 

@@ -3,3 +3,4 @@ dist/
 coverage/
 examples/**/*.md
 *.md
+dist-demo/
